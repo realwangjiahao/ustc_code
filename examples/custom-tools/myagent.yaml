@@ -1,0 +1,15 @@
+version: 1
+agent:
+  extend: default
+  tools:
+    - "ustc_code.tools.multiagent:Task"
+    - "ustc_code.tools.todo:SetTodoList"
+    - "ustc_code.tools.shell:Shell"
+    - "ustc_code.tools.file:ReadFile"
+    - "ustc_code.tools.file:Glob"
+    - "ustc_code.tools.file:Grep"
+    - "ustc_code.tools.file:WriteFile"
+    - "ustc_code.tools.file:StrReplaceFile"
+    - "ustc_code.tools.web:SearchWeb"
+    - "ustc_code.tools.web:FetchURL"
+    - "my_tools.ls:Ls" # custom tool

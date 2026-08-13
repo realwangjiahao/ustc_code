@@ -1,0 +1,139 @@
+# Data Locations
+
+USTC Code stores all data in the `~/.ustc_code/` directory under the user's home directory. This page describes the locations and purposes of various data files.
+
+::: tip
+You can customize the share directory path by setting the `USTC_CODE_SHARE_DIR` environment variable. See [Environment Variables](./env-vars.md#ustc-code-share-dir) for details.
+
+Note: `USTC_CODE_SHARE_DIR` only affects the storage location of the runtime data listed above, not the [Agent Skills](../customization/skills.md) search paths. Skills, as cross-tool shared capability extensions, are a different type of data from application runtime data.
+:::
+
+## Directory structure
+
+```
+~/.ustc_code/
+├── config.toml           # Main configuration file
+├── ustc-code.json             # Metadata
+├── mcp.json              # MCP server configuration
+├── credentials/          # OAuth credentials
+│   └── <provider>.json
+├── sessions/             # Session data
+│   └── <work-dir-hash>/
+│       └── <session-id>/
+│           ├── context.jsonl
+│           ├── wire.jsonl
+│           └── state.json
+├── plans/                # Plan mode plan files
+│   └── <slug>.md
+├── user-history/         # Input history
+│   └── <work-dir-hash>.jsonl
+└── logs/                 # Logs
+    └── ustc-code.log
+```
+
+## Configuration and metadata
+
+### `config.toml`
+
+Main configuration file, stores providers, models, services, and runtime parameters. See [Config Files](./config-files.md) for details.
+
+You can specify a configuration file at a different location with the `--config-file` flag.
+
+### `ustc-code.json`
+
+Metadata file, stores USTC Code's runtime state, including:
+
+- `work_dirs`: List of working directories and their last used session IDs
+- `thinking`: Whether thinking mode was enabled in the last session
+
+This file is automatically managed by USTC Code and typically doesn't need manual editing.
+
+### `mcp.json`
+
+MCP server configuration file, stores MCP servers added via the `ustc-code mcp add` command. See [MCP](../customization/mcp.md) for details.
+
+Example structure:
+
+```json
+{
+  "mcpServers": {
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "transport": "http",
+      "headers": {
+        "CONTEXT7_API_KEY": "ctx7sk-xxx"
+      }
+    }
+  }
+}
+```
+
+## Credentials
+
+OAuth credentials are stored in the `~/.ustc_code/credentials/` directory. After logging in to your USTC Code account via `/login`, OAuth tokens are saved in this directory.
+
+Files in this directory have permissions set to read/write for the current user only (600) to protect sensitive information.
+
+## Session data
+
+Session data is grouped by working directory and stored under `~/.ustc_code/sessions/`. Each working directory corresponds to a subdirectory named with the path's MD5 hash, and each session corresponds to a subdirectory named with the session ID.
+
+### `context.jsonl`
+
+Context history file, stores the session's full context in JSON Lines (JSONL) format. The first line is a system prompt record (`_system_prompt`), followed by messages (user input, model response, tool calls, etc.) and internal records (checkpoints, token usage, etc.).
+
+The system prompt is generated and frozen at session creation time, and reused on session restore instead of being regenerated.
+
+USTC Code uses this file to restore session context when using `--continue` or `--session`.
+
+### `wire.jsonl`
+
+Wire message log file, stores Wire events during the session in JSON Lines (JSONL) format. Used for session replay and extracting session titles.
+
+### `state.json`
+
+Session state file, stores the session's runtime state, including:
+
+- `approval`: Approval decision state (YOLO mode on/off, auto-approved operation types)
+- `plan_mode`: Plan mode on/off status
+- `plan_session_id`: Unique identifier for the current plan session, used to associate the plan file
+- `plan_slug`: The file path identifier for the plan (the slug in `~/.ustc_code/plans/<slug>.md`), preserved so restarts resume the same file
+- `dynamic_subagents`: Dynamically created subagent definitions
+- `additional_dirs`: Additional workspace directories added via `--add-dir` or `/add-dir`
+
+When resuming a session, USTC Code reads this file to restore the session state. This file uses atomic writes to prevent data corruption on crash.
+
+## Plan files
+
+Plan mode plan files are stored in the `~/.ustc_code/plans/` directory. Each plan session corresponds to a randomly named Markdown file (e.g. `<slug>.md`).
+
+The `plan_slug` is saved in `state.json`, so the same plan file is resumed after a process restart. Use `/plan clear` to delete the current plan session's file.
+
+## Input history
+
+User input history is stored in the `~/.ustc_code/user-history/` directory. Each working directory corresponds to a `.jsonl` file named with the path's MD5 hash.
+
+Input history is used for history browsing (up/down arrow keys) and search (Ctrl-R) in shell mode.
+
+## Logs
+
+Runtime logs are stored in `~/.ustc_code/logs/ustc-code.log`. Default log level is INFO, use the `--debug` flag to enable TRACE level.
+
+Log files are used for troubleshooting. When reporting bugs, please include relevant log content.
+
+## Cleaning data
+
+Deleting the share directory (default `~/.ustc_code/`, or the path specified by `USTC_CODE_SHARE_DIR`) completely clears all USTC Code data, including configuration, sessions, and history.
+
+To clean only specific data:
+
+| Need | Action |
+| --- | --- |
+| Reset configuration | Delete `~/.ustc_code/config.toml` |
+| Clear all sessions | Delete `~/.ustc_code/sessions/` directory |
+| Clear sessions for specific working directory | Use `/sessions` in shell mode to view and delete |
+| Clear plan files | Delete `~/.ustc_code/plans/` directory, or use `/plan clear` in plan mode |
+| Clear input history | Delete `~/.ustc_code/user-history/` directory |
+| Clear logs | Delete `~/.ustc_code/logs/` directory |
+| Clear MCP configuration | Delete `~/.ustc_code/mcp.json` or use `ustc-code mcp remove` |
+| Clear login credentials | Delete `~/.ustc_code/credentials/` directory or use `/logout` |

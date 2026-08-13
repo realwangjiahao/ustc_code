@@ -1,0 +1,115 @@
+[project]
+name = "ustc-code"
+version = "1.24.0"
+description = "USTC Code is your CLI agent."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiofiles>=24.0,<26.0",
+    "aiohttp==3.13.3",
+    "typer==0.21.1",
+    "kosong[contrib]==0.45.0",
+    "loguru>=0.6.0,<0.8",
+    "prompt-toolkit==3.0.52",
+    "pillow==12.1.0",
+    "pyyaml==6.0.3",
+    "rich==14.2.0",
+    "ripgrepy==2.2.0",
+    "streamingjson==0.0.5",
+    "trafilatura==2.0.0",
+    # lxml is used by trafilatura/htmldate/justext; keep pinned for binary wheels.
+    "lxml==6.0.2",
+    "tenacity==9.1.2",
+    "fastmcp==2.12.5",
+    "pydantic==2.12.5",
+    "httpx[socks]==0.28.1",
+    "pykaos==0.7.0",
+    "tomlkit==0.14.0",
+    "jinja2==3.1.6",
+    "pyobjc-framework-cocoa>=12.1 ; sys_platform == 'darwin'",
+    "keyring>=25.7.0",
+    "setproctitle>=1.3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller==6.18.0",
+    "inline-snapshot[black]>=0.31.1",
+    "pyright>=1.1.407",
+    "ty>=0.0.9",
+    "pytest>=9.0.2",
+    "pytest-asyncio>=1.3.0",
+    "ruff>=0.14.10",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.5,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["ustc_code"]
+module-root = ""
+source-exclude = ["examples/**/*", "tests/**/*", "ustc_code/deps/**/*"]
+
+[tool.uv.workspace]
+members = [
+    "packages/kosong",
+    "packages/kaos",
+]
+
+[tool.uv.sources]
+kosong = { workspace = true }
+pykaos = { workspace = true }
+ustc-code = { workspace = true }
+
+[project.scripts]
+ustc-code = "ustc_code.__main__:main"
+ustc_code = "ustc_code.__main__:main"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle
+    "F",   # Pyflakes
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "SIM", # flake8-simplify
+    "I",   # isort
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["E501"]
+"tests_e2e/**/*.py" = ["E501"]
+
+[tool.pyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.14"
+include = [
+    "ustc_code/**/*.py",
+    "tests/**/*.py",
+    "tests_ai/scripts/**/*.py",
+    "tests_e2e/**/*.py",
+]
+strict = ["ustc_code/**/*.py"]
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.ty.src]
+include = [
+    "ustc_code/**/*.py",
+    "tests/**/*.py",
+    "tests_ai/scripts/**/*.py",
+    "tests_e2e/**/*.py",
+]
+
+[tool.typos.files]
+extend-exclude = ["ustc-code.spec", "pyinstaller.py"]
+
+[tool.typos.default.extend-words]
+datas = "datas"
+Seeked = "Seeked"
+seeked = "seeked"
+iterm = "iterm"

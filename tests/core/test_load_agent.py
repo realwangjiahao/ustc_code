@@ -1,0 +1,253 @@
+"""Tests for agent loading functionality."""
+
+from __future__ import annotations
+
+import tempfile
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from inline_snapshot import snapshot
+
+from ustc_code.agentspec import DEFAULT_AGENT_FILE
+from ustc_code.config import Config
+from ustc_code.exception import InvalidToolError, SystemPromptTemplateError
+from ustc_code.session import Session
+from ustc_code.session_state import DynamicSubagentSpec
+from ustc_code.soul.agent import BuiltinSystemPromptArgs, Runtime, _load_system_prompt, load_agent
+from ustc_code.soul.approval import Approval
+from ustc_code.soul.denwarenji import DenwaRenji
+from ustc_code.soul.toolset import UstcCodeToolset
+from ustc_code.utils.environment import Environment
+
+
+def test_load_system_prompt(system_prompt_file: Path, builtin_args: BuiltinSystemPromptArgs):
+    """Test loading system prompt with template substitution."""
+    prompt = _load_system_prompt(system_prompt_file, {"CUSTOM_ARG": "test_value"}, builtin_args)
+
+    assert "Test system prompt with " in prompt
+    assert "1970-01-01" in prompt  # Should contain the actual timestamp
+    assert builtin_args.USTC_CODE_NOW in prompt
+    assert "test_value" in prompt
+
+
+def test_load_system_prompt_allows_literal_dollar(builtin_args: BuiltinSystemPromptArgs):
+    """System prompt should allow literal $ without template errors."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        system_md = tmpdir / "system.md"
+        system_md.write_text("Price is $100, path $PATH, time ${USTC_CODE_NOW}.")
+        prompt = _load_system_prompt(system_md, {}, builtin_args)
+
+    assert "$100" in prompt
+    assert "$PATH" in prompt
+    assert builtin_args.USTC_CODE_NOW in prompt
+
+
+def test_load_system_prompt_missing_arg_raises(builtin_args: BuiltinSystemPromptArgs):
+    """Missing template args should raise a dedicated error."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        system_md = tmpdir / "system.md"
+        system_md.write_text("Missing ${UNKNOWN_ARG}.")
+        with pytest.raises(SystemPromptTemplateError):
+            _load_system_prompt(system_md, {}, builtin_args)
+
+
+def test_load_tools_valid(runtime: Runtime):
+    """Test loading valid tools."""
+    tool_paths = ["ustc_code.tools.think:Think", "ustc_code.tools.shell:Shell"]
+    toolset = UstcCodeToolset()
+    toolset.load_tools(
+        tool_paths,
+        {
+            Runtime: runtime,
+            Config: runtime.config,
+            BuiltinSystemPromptArgs: runtime.builtin_args,
+            Session: runtime.session,
+            DenwaRenji: runtime.denwa_renji,
+            Approval: runtime.approval,
+            Environment: runtime.environment,
+        },
+    )
+    assert len(toolset.tools) == snapshot(2)
+
+
+def test_load_tools_invalid(runtime: Runtime):
+    """Test loading with invalid tool paths."""
+    tool_paths = ["ustc_code.tools.nonexistent:Tool", "ustc_code.tools.think:Think"]
+    toolset = UstcCodeToolset()
+    try:
+        toolset.load_tools(
+            tool_paths,
+            {
+                Runtime: runtime,
+                Config: runtime.config,
+                BuiltinSystemPromptArgs: runtime.builtin_args,
+                Session: runtime.session,
+                DenwaRenji: runtime.denwa_renji,
+                Approval: runtime.approval,
+            },
+        )
+        raise AssertionError("should fail to load non-existing tool")
+    except InvalidToolError as e:
+        assert "ustc_code.tools.nonexistent:Tool" in str(e)
+
+
+async def test_load_agent_invalid_tools(agent_file_invalid_tools: Path, runtime: Runtime):
+    """Test loading agent with invalid tools raises ValueError."""
+    with pytest.raises(ValueError, match="Invalid tools"):
+        await load_agent(agent_file_invalid_tools, runtime, mcp_configs=[])
+
+
+async def test_fixed_subagent_does_not_restore_dynamic_subagents(runtime: Runtime):
+    """Fixed subagents should not have dynamic subagents injected into their LaborMarket."""
+    # Inject a dynamic subagent spec into session state
+    runtime.session.state.dynamic_subagents = [
+        DynamicSubagentSpec(name="dynamic-helper", system_prompt="I am dynamic"),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+
+        # Create system prompts
+        (tmpdir / "system.md").write_text("Main agent prompt")
+        (tmpdir / "sub_system.md").write_text("Sub agent prompt")
+
+        # Create sub agent YAML (no subagents, minimal tools)
+        sub_yaml = tmpdir / "sub.yaml"
+        sub_yaml.write_text(
+            'version: 1\nagent:\n  name: "Sub"\n'
+            "  system_prompt_path: ./sub_system.md\n"
+            '  tools: ["ustc_code.tools.think:Think"]\n'
+        )
+
+        # Create main agent YAML with a fixed subagent
+        agent_yaml = tmpdir / "agent.yaml"
+        agent_yaml.write_text(
+            'version: 1\nagent:\n  name: "Main"\n'
+            "  system_prompt_path: ./system.md\n"
+            '  tools: ["ustc_code.tools.think:Think"]\n'
+            "  subagents:\n"
+            "    coder:\n"
+            "      path: ./sub.yaml\n"
+            '      description: "A sub agent"\n'
+        )
+
+        agent = await load_agent(agent_yaml, runtime, mcp_configs=[])
+
+    # Main agent should have the dynamic subagent restored
+    assert "dynamic-helper" in agent.runtime.labor_market.dynamic_subagents
+
+    # Fixed subagent should NOT have the dynamic subagent
+    fixed_sub = agent.runtime.labor_market.fixed_subagents["coder"]
+    assert "dynamic-helper" not in fixed_sub.runtime.labor_market.dynamic_subagents
+    assert len(fixed_sub.runtime.labor_market.dynamic_subagents) == 0
+
+
+async def test_load_agent_starts_mcp_in_background(runtime: Runtime, monkeypatch):
+    called: dict[str, bool] = {}
+
+    async def fake_load_mcp_tools(self, mcp_configs, runtime, in_background: bool = True):
+        called["in_background"] = in_background
+
+    monkeypatch.setattr(UstcCodeToolset, "load_mcp_tools", fake_load_mcp_tools)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        (tmpdir / "system.md").write_text("Main agent prompt")
+        agent_yaml = tmpdir / "agent.yaml"
+        agent_yaml.write_text(
+            'version: 1\nagent:\n  name: "Main"\n'
+            "  system_prompt_path: ./system.md\n"
+            '  tools: ["ustc_code.tools.think:Think"]\n'
+        )
+
+        await load_agent(agent_yaml, runtime, mcp_configs=[{"mcpServers": {}}])
+
+    assert called == {"in_background": True}
+
+
+async def test_load_agent_can_defer_mcp_loading(runtime: Runtime, monkeypatch):
+    called: dict[str, bool] = {}
+
+    async def fake_load_mcp_tools(self, mcp_configs, runtime, in_background: bool = True):
+        called["load_called"] = True
+
+    def fake_defer_mcp_tool_loading(self, mcp_configs, runtime):
+        called["defer_called"] = True
+
+    monkeypatch.setattr(UstcCodeToolset, "load_mcp_tools", fake_load_mcp_tools)
+    monkeypatch.setattr(UstcCodeToolset, "defer_mcp_tool_loading", fake_defer_mcp_tool_loading)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        (tmpdir / "system.md").write_text("Main agent prompt")
+        agent_yaml = tmpdir / "agent.yaml"
+        agent_yaml.write_text(
+            'version: 1\nagent:\n  name: "Main"\n'
+            "  system_prompt_path: ./system.md\n"
+            '  tools: ["ustc_code.tools.think:Think"]\n'
+        )
+
+        await load_agent(
+            agent_yaml,
+            runtime,
+            mcp_configs=[{"mcpServers": {}}],
+            start_mcp_loading=False,
+        )
+
+    assert called == {"defer_called": True}
+
+
+async def test_default_agent_loads_structured_code_tools(runtime: Runtime):
+    """Structured tools load alongside, rather than instead of, text file tools."""
+    agent = await load_agent(DEFAULT_AGENT_FILE, runtime, mcp_configs=[])
+
+    tool_names = {tool.name for tool in agent.toolset.tools}
+    assert {
+        "Delegate",
+        "Grep",
+        "ReadFile",
+        "StrReplaceFile",
+        "FindSymbol",
+        "ReadSymbol",
+        "ReplaceSymbol",
+        "RemoveSymbol",
+    } <= tool_names
+
+
+@pytest.fixture
+def agent_file_invalid_tools() -> Generator[Path, Any, Any]:
+    """Create an agent configuration file with invalid tools."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+
+        # Create system.md
+        system_md = tmpdir / "system.md"
+        system_md.write_text("You are a test agent")
+
+        # Create agent.yaml with invalid tools
+        agent_yaml = tmpdir / "agent.yaml"
+        agent_yaml.write_text("""
+version: 1
+agent:
+  name: "Test Agent"
+  system_prompt_path: ./system.md
+  tools: ["ustc_code.tools.nonexistent:Tool"]
+""")
+
+        yield agent_yaml
+
+
+@pytest.fixture
+def system_prompt_file() -> Generator[Path, Any, Any]:
+    """Create a system prompt file with template variables."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+
+        system_md = tmpdir / "system.md"
+        system_md.write_text("Test system prompt with ${USTC_CODE_NOW} and ${CUSTOM_ARG}")
+
+        yield system_md

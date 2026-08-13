@@ -1,0 +1,11 @@
+class ApprovalActions:
+    READ_WORKSPACE_FILE = "read_workspace_file"
+    WRITE_WORKSPACE_FILE = "write_workspace_file"
+    WRITE_OUTSIDE_WORKSPACE_FILE = "write_outside_workspace_file"
+    EDIT_WORKSPACE_FILE = "edit_workspace_file"
+    EDIT_OUTSIDE_WORKSPACE_FILE = "edit_outside_workspace_file"
+    RUN_READONLY_SHELL = "run_readonly_shell"
+    RUN_MUTATING_SHELL = "run_mutating_shell"
+    RUN_BACKGROUND_SHELL = "run_background_shell"
+    NETWORK_FETCH_EXTERNAL = "network_fetch_external"
+    SEARCH_WEB = "search_web"

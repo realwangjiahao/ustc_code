@@ -1,0 +1,182 @@
+# Interaction and Input
+
+USTC Code provides rich interaction features to help you collaborate efficiently with AI.
+
+## Agent and shell mode
+
+USTC Code has two input modes:
+
+- **Agent mode**: The default mode, where input is sent to the AI for processing
+- **Shell mode**: Execute shell commands directly without leaving USTC Code
+
+Press `Ctrl-X` to switch between the two modes. The current mode is displayed in the bottom status bar.
+
+In shell mode, you can execute commands just like in a regular terminal:
+
+```sh
+$ ls -la
+$ git status
+$ npm run build
+```
+
+Shell mode also supports some slash commands, including `/help`, `/exit`, `/version`, `/editor`, `/changelog`, `/feedback`, `/export`, `/import`, and `/task`.
+
+::: warning Note
+In shell mode, each command executes independently. Commands that change the environment like `cd` or `export` won't affect subsequent commands.
+:::
+
+## Plan mode
+
+Plan mode is a read-only planning mode that lets the AI design an implementation plan before writing code, preventing wasted effort in the wrong direction.
+
+In plan mode, the AI can only use read-only tools (`Glob`, `Grep`, `ReadFile`) to explore the codebase — it cannot modify any files or execute commands. The AI writes its plan to a dedicated plan file, then submits it to you for approval. You can approve, reject, or provide revision feedback.
+
+### Entering plan mode
+
+There are three ways to enter plan mode:
+
+- **Keyboard shortcut**: Press `Shift-Tab` to toggle plan mode
+- **Slash command**: Enter `/plan` or `/plan on`
+- **AI-initiated**: When facing complex tasks, the AI may request to enter plan mode via the `EnterPlanMode` tool — you can accept or decline
+
+When plan mode is active, the prompt changes to `📋` and a blue `plan` badge appears in the status bar.
+
+### Reviewing plans
+
+When the AI finishes its plan, it submits it for approval via `ExitPlanMode`. The approval panel shows the full plan content, and you can:
+
+- **Approve / select an approach**: If the plan contains multiple alternative implementation paths, the AI lists 2–3 labeled options (e.g. "Option A", "Option B (Recommended)") for you to choose from — selecting one exits plan mode and tells the AI which path to follow. If the plan has a single path, an **Approve** button is shown instead.
+- **Reject**: Decline the plan, stay in plan mode, and provide feedback via conversation
+- **Revise**: Enter revision notes — the AI will update the plan and resubmit
+
+Press `Ctrl-E` to view the full plan content in a fullscreen pager.
+
+### Managing plan mode
+
+Use the `/plan` command to manage plan mode:
+
+- `/plan`: Toggle plan mode
+- `/plan on`: Enable plan mode
+- `/plan off`: Disable plan mode
+- `/plan view`: View the current plan content
+- `/plan clear`: Clear the current plan file
+
+## Thinking mode
+
+Thinking mode allows the AI to think more deeply before responding, suitable for handling complex problems.
+
+You can use the `/model` command to switch models and thinking mode. After selecting a model, if the model supports thinking mode, the system will ask whether to enable it. You can also enable it at startup with the `--thinking` flag:
+
+```sh
+ustc-code --thinking
+```
+
+::: tip
+Thinking mode requires support from the current model. Some models always use thinking mode and cannot be disabled.
+:::
+
+## Sending messages while running (steer)
+
+While the AI is executing a task, you can type and send follow-up messages in the input box without waiting for the current turn to finish. This feature is called "steering" and allows you to adjust the AI's direction mid-turn.
+
+Steer messages are appended to the context after the current step completes, and the AI will see and respond to your message before the next step begins. Approval requests and question panels are also handled inline with keyboard navigation during agent execution.
+
+Any text you type in the input box during a turn but haven't yet submitted is preserved when the turn ends — it won't be lost. You can press `Enter` to send it as the next message, or continue editing.
+
+::: tip
+Steer messages do not interrupt the AI's currently executing step — they are processed between steps. To interrupt immediately, use `Ctrl-C`.
+:::
+
+## Background tasks
+
+When the AI needs to run long-running commands (such as building a project, running a test suite, or starting a development server), it can launch them as background tasks. Background tasks run in a separate process, allowing the AI to continue handling other requests without waiting for the command to finish.
+
+How background tasks work:
+
+1. The AI uses the `Shell` tool with `run_in_background=true` to launch the command
+2. The tool immediately returns a task ID, and the AI continues with other work
+3. When the task completes, the system automatically notifies the AI, which will inform you of the results
+
+You can use the `/task` slash command to open the interactive task browser, where you can view the status and output of all background tasks in real time. See [Slash commands reference](../reference/slash-commands.md#task) for details.
+
+::: tip
+By default, up to 4 background tasks can run simultaneously. This can be adjusted in the `[background]` section of the config file. All background tasks are terminated when the CLI exits by default. See [Configuration files](../configuration/config-files.md#background).
+:::
+
+## Multi-line input
+
+Sometimes you need to enter multiple lines, such as pasting a code snippet or error log. Press `Ctrl-J` or `Alt-Enter` to insert a newline instead of sending the message immediately.
+
+After finishing your input, press `Enter` to send the complete message.
+
+## Clipboard and media paste
+
+Press `Ctrl-V` to paste text, images, or video files from the clipboard.
+
+In agent mode, longer pasted text (over 1000 characters or 15 lines) is automatically collapsed into a `[Pasted text #n]` placeholder in the input box to keep the interface clean. The full content is still expanded and sent to the model when submitting. When using an external editor (`Ctrl-O`), placeholders are automatically expanded to the original text; unmodified portions are re-collapsed after saving.
+
+If the clipboard contains an image, USTC Code caches the image to disk and displays it as an `[image:…]` placeholder in the input box. After sending the message, the AI can see and analyze the image. If the clipboard contains a video file, its file path is inserted as text into the input box.
+
+::: tip
+Image input requires the model to support the `image_in` capability. Video input requires the `video_in` capability.
+:::
+
+## Slash commands
+
+Slash commands are special instructions starting with `/`, used to execute USTC Code's built-in features, such as `/help`, `/login`, `/sessions`, etc. After typing `/`, a list of available commands will automatically appear. For the complete list of slash commands, see the [slash commands reference](../reference/slash-commands.md).
+
+## @ path completion
+
+When you type `@` in a message, USTC Code will auto-complete file and directory paths in the working directory. This allows you to conveniently reference files in your project:
+
+```
+Check if there are any issues with @src/components/Button.tsx
+```
+
+After typing `@`, start entering the filename and matching completions will appear. Press `Tab` or `Enter` to select a completion.
+
+## Structured questions
+
+During execution, the AI may need you to make choices to determine the next direction. In such cases, the AI will use the `AskUserQuestion` tool to present structured questions and options.
+
+The question panel displays the question description and available options. You can select using the keyboard:
+
+- Use arrow keys (up / down) to navigate options
+- Press `Enter` to confirm selection
+- Press `Space` to toggle selection in multi-select mode
+- Select "Other" to enter custom text
+- Press `Esc` to skip the question
+
+Each question supports 2–4 predefined options, and the AI will set appropriate options and descriptions based on the current task context. If there are multiple questions to answer, the panel displays them as tabs — use Left/Right arrow keys or `Tab` to switch between questions. Answered questions are marked as completed, and switching back to an answered question restores the previous selection.
+
+::: tip
+The AI only uses this tool when your choice genuinely affects subsequent actions. For decisions that can be inferred from context, the AI will decide on its own and continue execution.
+:::
+
+## Approvals and confirmations
+
+When the AI needs to perform operations that may have an impact (such as modifying files or running commands), USTC Code will request your confirmation.
+
+The confirmation prompt will show operation details, including shell command and file diff previews. If the content is long and truncated, you can press `Ctrl-E` to expand and view the full content. You can choose:
+
+- **Allow**: Execute this operation
+- **Allow for this session**: Automatically approve similar operations in the current session (this decision is persisted with the session and automatically restored when resuming)
+- **Reject**: Do not execute this operation
+
+If you trust the AI's operations, or you're running USTC Code in a safe isolated environment, you can enable "YOLO mode" to automatically approve all requests:
+
+```sh
+# Enable at startup
+ustc-code --yolo
+
+# Or toggle during runtime
+/yolo
+```
+
+You can also set `default_yolo = true` in the config file to enable YOLO mode by default on every startup. See [Configuration files](../configuration/config-files.md).
+
+When YOLO mode is enabled, a yellow YOLO badge appears in the status bar at the bottom. Enter `/yolo` again to disable it.
+
+::: warning Note
+YOLO mode skips all confirmations. Make sure you understand the potential risks. It's recommended to only use this in controlled environments.
+:::

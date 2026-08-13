@@ -1,0 +1,36 @@
+version: 1
+agent:
+  name: ""
+  system_prompt_path: ./system.md
+  system_prompt_args:
+    ROLE_ADDITIONAL: ""
+  tools:
+    - "ustc_code.tools.multiagent:Task"
+    - "ustc_code.tools.multiagent:Delegate"
+    # - "ustc_code.tools.multiagent:CreateSubagent"
+    # - "ustc_code.tools.dmail:SendDMail"
+    # - "ustc_code.tools.think:Think"
+    - "ustc_code.tools.ask_user:AskUserQuestion"
+    - "ustc_code.tools.todo:SetTodoList"
+    - "ustc_code.tools.shell:Shell"
+    - "ustc_code.tools.background:TaskList"
+    - "ustc_code.tools.background:TaskOutput"
+    - "ustc_code.tools.background:TaskStop"
+    - "ustc_code.tools.file:ReadFile"
+    - "ustc_code.tools.file:ReadMediaFile"
+    - "ustc_code.tools.file:Glob"
+    - "ustc_code.tools.file:Grep"
+    - "ustc_code.tools.file:WriteFile"
+    - "ustc_code.tools.file:StrReplaceFile"
+    - "ustc_code.tools.code:FindSymbol"
+    - "ustc_code.tools.code:ReadSymbol"
+    - "ustc_code.tools.code:ReplaceSymbol"
+    - "ustc_code.tools.code:RemoveSymbol"
+    - "ustc_code.tools.web:SearchWeb"
+    - "ustc_code.tools.web:FetchURL"
+    - "ustc_code.tools.plan:ExitPlanMode"
+    - "ustc_code.tools.plan.enter:EnterPlanMode"
+  subagents:
+    coder:
+      path: ./sub.yaml
+      description: "Good at general software engineering tasks."

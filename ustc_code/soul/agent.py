@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import pydantic
+from jinja2 import Environment as JinjaEnvironment
+from jinja2 import StrictUndefined, TemplateError, UndefinedError
+from kaos.path import KaosPath
+from kosong.tooling import Toolset
+
+from ustc_code.agentspec import load_agent_spec
+from ustc_code.auth.oauth import OAuthManager
+from ustc_code.background import BackgroundTaskManager
+from ustc_code.config import Config
+from ustc_code.exception import MCPConfigError, SystemPromptTemplateError
+from ustc_code.llm import LLM
+from ustc_code.notifications import NotificationManager
+from ustc_code.session import Session
+from ustc_code.skill import Skill, discover_skills_from_roots, index_skills, resolve_skills_roots
+from ustc_code.soul.approval import Approval, ApprovalState
+from ustc_code.soul.denwarenji import DenwaRenji
+from ustc_code.soul.toolset import UstcCodeToolset
+from ustc_code.trace import TraceStore
+from ustc_code.utils.environment import Environment
+from ustc_code.utils.logging import logger
+from ustc_code.utils.path import list_directory
+
+if TYPE_CHECKING:
+    from fastmcp.mcp_config import MCPConfig
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BuiltinSystemPromptArgs:
+    """Builtin system prompt arguments."""
+
+    USTC_CODE_NOW: str
+    """The current datetime."""
+    USTC_CODE_WORK_DIR: KaosPath
+    """The absolute path of current working directory."""
+    USTC_CODE_WORK_DIR_LS: str
+    """The directory listing of current working directory."""
+    USTC_CODE_AGENTS_MD: str  # TODO: move to first message from system prompt
+    """The content of AGENTS.md."""
+    USTC_CODE_SKILLS: str
+    """Formatted information about available skills."""
+    USTC_CODE_ADDITIONAL_DIRS_INFO: str
+    """Formatted information about additional directories in the workspace."""
+
+
+async def load_agents_md(work_dir: KaosPath) -> str | None:
+    paths = [
+        work_dir / "AGENTS.md",
+        work_dir / "agents.md",
+    ]
+    for path in paths:
+        if await path.is_file():
+            logger.info("Loaded agents.md: {path}", path=path)
+            return (await path.read_text()).strip()
+    logger.info("No AGENTS.md found in {work_dir}", work_dir=work_dir)
+    return None
+
+
+type OrchestrationRole = Literal["planner", "worker", "reviewer"]
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentRoleProfile:
+    role: OrchestrationRole
+    purpose: str
+    system_suffix: str
+    hidden_tools: frozenset[str]
+
+
+ORCHESTRATION_ROLE_PROFILES: dict[OrchestrationRole, SubagentRoleProfile] = {
+    "planner": SubagentRoleProfile(
+        role="planner",
+        purpose="Decompose the task into one focused subtask with acceptance criteria.",
+        system_suffix=(
+            "You are acting as the planner in a planner -> worker -> reviewer pipeline. "
+            "Do not write files, edit files, or execute shell commands. "
+            "Focus on task decomposition, constraints, acceptance criteria, and review focus."
+        ),
+        hidden_tools=frozenset(
+            {
+                "Shell",
+                "WriteFile",
+                "StrReplaceFile",
+                "ReplaceSymbol",
+                "RemoveSymbol",
+                "Task",
+                "Delegate",
+                "CreateSubagent",
+            }
+        ),
+    ),
+    "worker": SubagentRoleProfile(
+        role="worker",
+        purpose="Execute the assigned subtask and produce the concrete result.",
+        system_suffix=(
+            "You are acting as the worker in a planner -> worker -> reviewer pipeline. "
+            "Focus on execution and concrete deliverables."
+        ),
+        hidden_tools=frozenset(),
+    ),
+    "reviewer": SubagentRoleProfile(
+        role="reviewer",
+        purpose="Review the worker result, identify gaps, and produce a verdict.",
+        system_suffix=(
+            "You are acting as the reviewer in a planner -> worker -> reviewer pipeline. "
+            "Do not write files, edit files, or execute shell commands. "
+            "Focus on finding gaps, unmet criteria, and follow-up actions."
+        ),
+        hidden_tools=frozenset(
+            {
+                "Shell",
+                "WriteFile",
+                "StrReplaceFile",
+                "ReplaceSymbol",
+                "RemoveSymbol",
+                "Task",
+                "Delegate",
+                "CreateSubagent",
+            }
+        ),
+    ),
+}
+
+
+@dataclass(slots=True, kw_only=True)
+class Runtime:
+    """Agent runtime."""
+
+    config: Config
+    oauth: OAuthManager
+    llm: LLM | None  # we do not freeze the `Runtime` dataclass because LLM can be changed
+    session: Session
+    builtin_args: BuiltinSystemPromptArgs
+    denwa_renji: DenwaRenji
+    approval: Approval
+    labor_market: LaborMarket
+    environment: Environment
+    notifications: NotificationManager
+    background_tasks: BackgroundTaskManager
+    skills: dict[str, Skill]
+    trace_store: TraceStore | None = None
+    additional_dirs: list[KaosPath]
+    role: Literal["root", "fixed_subagent", "dynamic_subagent"] = "root"
+
+    @staticmethod
+    async def create(
+        config: Config,
+        oauth: OAuthManager,
+        llm: LLM | None,
+        session: Session,
+        yolo: bool,
+        skills_dir: KaosPath | None = None,
+    ) -> Runtime:
+        ls_output, agents_md, environment = await asyncio.gather(
+            list_directory(session.work_dir),
+            load_agents_md(session.work_dir),
+            Environment.detect(),
+        )
+
+        # Discover and format skills
+        skills_roots = await resolve_skills_roots(session.work_dir, skills_dir_override=skills_dir)
+        skills = await discover_skills_from_roots(skills_roots)
+        skills_by_name = index_skills(skills)
+        logger.info("Discovered {count} skill(s)", count=len(skills))
+        skills_formatted = "\n".join(
+            (
+                f"- {skill.name}\n"
+                f"  - Path: {skill.skill_md_file}\n"
+                f"  - Description: {skill.description}"
+            )
+            for skill in skills
+        )
+
+        # Restore additional directories from session state, pruning stale entries
+        additional_dirs: list[KaosPath] = []
+        pruned = False
+        valid_dir_strs: list[str] = []
+        for dir_str in session.state.additional_dirs:
+            d = KaosPath(dir_str).canonical()
+            if await d.is_dir():
+                additional_dirs.append(d)
+                valid_dir_strs.append(dir_str)
+            else:
+                logger.warning(
+                    "Additional directory no longer exists, removing from state: {dir}",
+                    dir=dir_str,
+                )
+                pruned = True
+        if pruned:
+            session.state.additional_dirs = valid_dir_strs
+            session.save_state()
+
+        # Format additional dirs info for system prompt
+        additional_dirs_info = ""
+        if additional_dirs:
+            parts: list[str] = []
+            for d in additional_dirs:
+                try:
+                    dir_ls = await list_directory(d)
+                except OSError:
+                    logger.warning(
+                        "Cannot list additional directory, skipping listing: {dir}", dir=d
+                    )
+                    dir_ls = "[directory not readable]"
+                parts.append(f"### `{d}`\n\n```\n{dir_ls}\n```")
+            additional_dirs_info = "\n\n".join(parts)
+
+        # Merge CLI flag with persisted session state
+        effective_yolo = yolo or session.state.approval.yolo
+        saved_actions = set(session.state.approval.auto_approve_actions)
+
+        def _on_approval_change() -> None:
+            session.state.approval.yolo = approval_state.yolo
+            session.state.approval.auto_approve_actions = set(approval_state.auto_approve_actions)
+            session.save_state()
+
+        approval_state = ApprovalState(
+            yolo=effective_yolo,
+            auto_approve_actions=saved_actions,
+            on_change=_on_approval_change,
+        )
+        notifications = NotificationManager(
+            session.context_file.parent / "notifications",
+            config.notifications,
+        )
+
+        return Runtime(
+            config=config,
+            oauth=oauth,
+            llm=llm,
+            session=session,
+            builtin_args=BuiltinSystemPromptArgs(
+                USTC_CODE_NOW=datetime.now().astimezone().isoformat(),
+                USTC_CODE_WORK_DIR=session.work_dir,
+                USTC_CODE_WORK_DIR_LS=ls_output,
+                USTC_CODE_AGENTS_MD=agents_md or "",
+                USTC_CODE_SKILLS=skills_formatted or "No skills found.",
+                USTC_CODE_ADDITIONAL_DIRS_INFO=additional_dirs_info,
+            ),
+            denwa_renji=DenwaRenji(),
+            approval=Approval(state=approval_state),
+            labor_market=LaborMarket(),
+            environment=environment,
+            notifications=notifications,
+            background_tasks=BackgroundTaskManager(
+                session,
+                config.background,
+                notifications=notifications,
+            ),
+            skills=skills_by_name,
+            trace_store=TraceStore(session.dir, session.id),
+            additional_dirs=additional_dirs,
+            role="root",
+        )
+
+    def copy_for_fixed_subagent(self) -> Runtime:
+        """Clone runtime for fixed subagent."""
+        return Runtime(
+            config=self.config,
+            oauth=self.oauth,
+            llm=self.llm,
+            session=self.session,
+            builtin_args=self.builtin_args,
+            denwa_renji=DenwaRenji(),  # subagent must have its own DenwaRenji
+            approval=self.approval.share(),
+            labor_market=LaborMarket(),  # fixed subagent has its own LaborMarket
+            environment=self.environment,
+            notifications=self.notifications,
+            background_tasks=self.background_tasks.copy_for_role("fixed_subagent"),
+            skills=self.skills,
+            trace_store=self.trace_store,
+            # Share the same list reference so /add-dir mutations propagate to all agents
+            additional_dirs=self.additional_dirs,
+            role="fixed_subagent",
+        )
+
+    def copy_for_dynamic_subagent(self) -> Runtime:
+        """Clone runtime for dynamic subagent."""
+        return Runtime(
+            config=self.config,
+            oauth=self.oauth,
+            llm=self.llm,
+            session=self.session,
+            builtin_args=self.builtin_args,
+            denwa_renji=DenwaRenji(),  # subagent must have its own DenwaRenji
+            approval=self.approval.share(),
+            labor_market=self.labor_market,  # dynamic subagent shares LaborMarket with main agent
+            environment=self.environment,
+            notifications=self.notifications,
+            background_tasks=self.background_tasks.copy_for_role("dynamic_subagent"),
+            skills=self.skills,
+            trace_store=self.trace_store,
+            # Share the same list reference so /add-dir mutations propagate to all agents
+            additional_dirs=self.additional_dirs,
+            role="dynamic_subagent",
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Agent:
+    """The loaded agent."""
+
+    name: str
+    system_prompt: str
+    toolset: Toolset
+    runtime: Runtime
+    """Each agent has its own runtime, which should be derived from its main agent."""
+
+
+class LaborMarket:
+    def __init__(self):
+        self.fixed_subagents: dict[str, Agent] = {}
+        self.fixed_subagent_descs: dict[str, str] = {}
+        self.dynamic_subagents: dict[str, Agent] = {}
+
+    @property
+    def subagents(self) -> Mapping[str, Agent]:
+        """Get all subagents in the labor market."""
+        return {**self.fixed_subagents, **self.dynamic_subagents}
+
+    def add_fixed_subagent(self, name: str, agent: Agent, description: str):
+        """Add a fixed subagent."""
+        self.fixed_subagents[name] = agent
+        self.fixed_subagent_descs[name] = description
+
+    def add_dynamic_subagent(self, name: str, agent: Agent):
+        """Add a dynamic subagent."""
+        self.dynamic_subagents[name] = agent
+
+
+async def load_agent(
+    agent_file: Path,
+    runtime: Runtime,
+    *,
+    mcp_configs: list[MCPConfig] | list[dict[str, Any]],
+    start_mcp_loading: bool = True,
+    _restore_dynamic_subagents: bool = True,
+) -> Agent:
+    """
+    Load agent from specification file.
+
+    Raises:
+        FileNotFoundError: When the agent file is not found.
+        AgentSpecError(UstcCodeException, ValueError): When the agent specification is invalid.
+        SystemPromptTemplateError(UstcCodeException, ValueError): When the system prompt template
+            is invalid.
+        InvalidToolError(UstcCodeException, ValueError): When any tool cannot be loaded.
+        MCPConfigError(UstcCodeException, ValueError): When any MCP configuration is invalid.
+        MCPRuntimeError(UstcCodeException, RuntimeError): When any MCP server cannot be connected.
+    """
+    logger.info("Loading agent: {agent_file}", agent_file=agent_file)
+    agent_spec = load_agent_spec(agent_file)
+
+    system_prompt = _load_system_prompt(
+        agent_spec.system_prompt_path,
+        agent_spec.system_prompt_args,
+        runtime.builtin_args,
+    )
+
+    # load subagents before loading tools because Task tool depends on LaborMarket on initialization
+    for subagent_name, subagent_spec in agent_spec.subagents.items():
+        logger.debug("Loading subagent: {subagent_name}", subagent_name=subagent_name)
+        subagent = await load_agent(
+            subagent_spec.path,
+            runtime.copy_for_fixed_subagent(),
+            mcp_configs=mcp_configs,
+            start_mcp_loading=start_mcp_loading,
+            _restore_dynamic_subagents=False,
+        )
+        runtime.labor_market.add_fixed_subagent(subagent_name, subagent, subagent_spec.description)
+
+    toolset = UstcCodeToolset(runtime)
+    tool_deps = {
+        UstcCodeToolset: toolset,
+        Runtime: runtime,
+        # TODO: remove all the following dependencies and use Runtime instead
+        Config: runtime.config,
+        BuiltinSystemPromptArgs: runtime.builtin_args,
+        Session: runtime.session,
+        DenwaRenji: runtime.denwa_renji,
+        Approval: runtime.approval,
+        LaborMarket: runtime.labor_market,
+        Environment: runtime.environment,
+    }
+    tools = agent_spec.tools
+    if agent_spec.exclude_tools:
+        logger.debug("Excluding tools: {tools}", tools=agent_spec.exclude_tools)
+        tools = [tool for tool in tools if tool not in agent_spec.exclude_tools]
+    toolset.load_tools(tools, tool_deps)
+
+    if mcp_configs:
+        validated_mcp_configs: list[MCPConfig] = []
+        if mcp_configs:
+            from fastmcp.mcp_config import MCPConfig
+
+            for mcp_config in mcp_configs:
+                try:
+                    validated_mcp_configs.append(
+                        mcp_config
+                        if isinstance(mcp_config, MCPConfig)
+                        else MCPConfig.model_validate(mcp_config)
+                    )
+                except pydantic.ValidationError as e:
+                    raise MCPConfigError(f"Invalid MCP config: {e}") from e
+        if start_mcp_loading:
+            await toolset.load_mcp_tools(validated_mcp_configs, runtime, in_background=True)
+        else:
+            toolset.defer_mcp_tool_loading(validated_mcp_configs, runtime)
+
+    # Restore dynamic subagents from persisted session state
+    # Skip for fixed subagents — they have their own isolated LaborMarket
+    if _restore_dynamic_subagents:
+        for subagent_spec in runtime.session.state.dynamic_subagents:
+            if subagent_spec.name not in runtime.labor_market.subagents:
+                subagent = Agent(
+                    name=subagent_spec.name,
+                    system_prompt=subagent_spec.system_prompt,
+                    toolset=toolset,
+                    runtime=runtime.copy_for_dynamic_subagent(),
+                )
+                runtime.labor_market.add_dynamic_subagent(subagent_spec.name, subagent)
+
+    return Agent(
+        name=agent_spec.name,
+        system_prompt=system_prompt,
+        toolset=toolset,
+        runtime=runtime,
+    )
+
+
+def _load_system_prompt(
+    path: Path, args: dict[str, str], builtin_args: BuiltinSystemPromptArgs
+) -> str:
+    logger.info("Loading system prompt: {path}", path=path)
+    system_prompt = path.read_text(encoding="utf-8").strip()
+    logger.debug(
+        "Substituting system prompt with builtin args: {builtin_args}, spec args: {spec_args}",
+        builtin_args=builtin_args,
+        spec_args=args,
+    )
+    env = JinjaEnvironment(
+        keep_trailing_newline=True,
+        lstrip_blocks=True,
+        trim_blocks=True,
+        variable_start_string="${",
+        variable_end_string="}",
+        undefined=StrictUndefined,
+    )
+    try:
+        template = env.from_string(system_prompt)
+        return template.render(asdict(builtin_args), **args)
+    except UndefinedError as exc:
+        raise SystemPromptTemplateError(f"Missing system prompt arg in {path}: {exc}") from exc
+    except TemplateError as exc:
+        raise SystemPromptTemplateError(f"Invalid system prompt template: {path}: {exc}") from exc
